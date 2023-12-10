@@ -51,6 +51,7 @@ type Client struct {
 	conn       *clientQUICConnection
 	closeIdle  atomic.Bool
 	pending    *clientOffer
+	lastActive atomic.Pointer[time.Time]
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -159,6 +160,8 @@ func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
 		pending.err = err
 		if err == nil {
 			c.conn = conn
+			c.lastActive.Store(nil)
+			go c.watchConnForDC(conn)
 		}
 	}
 	if c.pending == pending {
@@ -209,6 +212,51 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	return conn, nil
 }
 
+func (c *Client) IdleTime() time.Duration {
+	lastActive := c.lastActive.Load()
+	if lastActive == nil {
+		return 0
+	}
+	return time.Since(*lastActive)
+}
+
+func (c *Client) watchConnForDC(conn *clientQUICConnection) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-conn.connDone:
+		case <-conn.quicConn.Context().Done():
+		case <-ticker.C:
+			// Hold conn.access so a stream or UDP session acquired concurrently
+			// either blocks the mark or resets it afterwards via onConnOpen.
+			conn.access.RLock()
+			if conn.streams == 0 && len(conn.udpConnMap) == 0 {
+				c.markIdle(conn)
+			}
+			conn.access.RUnlock()
+			continue
+		}
+		c.markIdle(conn)
+		return
+	}
+}
+
+// markIdle ignores connections that have already been replaced, so a late
+// close of an old connection cannot mark the client idle while a newer one is in use.
+func (c *Client) markIdle(conn *clientQUICConnection) {
+	c.connAccess.Lock()
+	defer c.connAccess.Unlock()
+	if c.conn == nil || c.conn == conn {
+		now := time.Now()
+		c.lastActive.CompareAndSwap(nil, &now)
+	}
+}
+
+func (c *Client) onConnOpen() {
+	c.lastActive.Store(nil)
+}
+
 func (c *Client) clientHandshake(conn *quic.Conn) error {
 	authStream, err := conn.OpenUniStream()
 	if err != nil {
@@ -254,6 +302,7 @@ func (c *Client) DialConn(ctx context.Context, destination M.Socksaddr) (net.Con
 		conn.releaseStream(false)
 		return nil, err
 	}
+	c.onConnOpen()
 	return &clientConn{
 		Stream:      stream,
 		parent:      conn,
@@ -282,6 +331,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	conn.udpSessionID++
 	conn.udpConnMap[sessionID] = clientPacketConn
 	conn.access.Unlock()
+	c.onConnOpen()
 	clientPacketConn.sessionID = sessionID
 	return clientPacketConn, nil
 }
